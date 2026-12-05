@@ -2,10 +2,13 @@
 //! or plugin bundles that differ from the installed ones. The site publishes
 //! both in `version.json` (`web/tools/bundle-plugins.ts`).
 //!
-//! Plugin updates download each changed `plugins/<name>.js`, or
-//! `plugins/<name>.wasm` where `version.json` lists one in `wasm_plugins`,
-//! verify its CRC-32 against `version.json` and hot-reload it. A loader
-//! update is the platform's ([`crate::Platform::update_loader`]).
+//! A Sunbird release key signs `version.json` (`signed.rs`), and every loader,
+//! launcher and plugin download must match the SHA-256 it lists for that file.
+//! The CRC-32s it also lists are still checked and show what changed. Plugin
+//! updates download each
+//! changed `plugins/<name>.js`, or `plugins/<name>.wasm` where `version.json`
+//! lists one in `wasm_plugins`, and hot-reload it. A loader update is the
+//! platform's ([`crate::Platform::update_loader`]).
 
 use std::{
    collections::{
@@ -59,13 +62,28 @@ pub(crate) struct Site {
    plugins:       BTreeMap<String, u32>,
    #[serde(default)]
    wasm_plugins:  BTreeMap<String, u32>,
+   /// Lowercase hex for each loader, launcher and plugin `.js` or `.wasm` that
+   /// clients download from the site or the latest GitHub release.
+   #[serde(default)]
+   sha256:        BTreeMap<String, String>,
 }
 
 impl Site {
    pub(crate) fn fetch() -> Result<Self, String> {
       let body =
          crate::fetch::get(&format!("{ASSETS}version.json")).map_err(|err| err.to_string())?;
-      serde_json::from_slice(&body).map_err(|err| format!("version.json: {err}"))
+      let sig = crate::fetch::get(&format!("{ASSETS}version.json.sig"))
+         .map_err(|err| format!("version.json.sig: {err}"))?;
+      if !std::str::from_utf8(&sig).is_ok_and(|sig| crate::signed::signed(&body, sig)) {
+         return Err("version.json is not signed by a Sunbird release key".to_owned());
+      }
+      let site: Self =
+         serde_json::from_slice(&body).map_err(|err| format!("version.json: {err}"))?;
+      HASHES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .clone_from(&site.sha256);
+      Ok(site)
    }
 
    pub(crate) fn selected(&self, name: &str) -> Result<crate::Code, String> {
@@ -133,6 +151,9 @@ static FOUND: Mutex<Option<Update>> = Mutex::new(None);
 /// The launchers' CRC-32s from the last `version.json`, kept apart from
 /// [`FOUND`] since a launcher refresh alone is no update to tell anyone about.
 static LAUNCHERS: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
+/// The SHA-256s from the last signed `version.json`, which every loader,
+/// launcher and plugin download must match.
+static HASHES: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 static PROGRESS: Mutex<Progress> = Mutex::new(Progress::Idle);
 
 /// How far a plugin update got.
@@ -291,7 +312,11 @@ pub fn install_listed(name: &str) -> Result<crate::installer::Installed, crate::
       .iter()
       .any(|plugin| plugin.name == name && plugin.format == Format::Wasm));
    let extension = if wasm { "wasm" } else { "js" };
-   crate::install(&format!("{ASSETS}plugins/{name}.{extension}"))
+   let file = format!("{name}.{extension}");
+   let url = format!("{ASSETS}plugins/{file}");
+   let name = crate::installer::name_of(&url, &["plugins", &file], None)?;
+   let bytes = download_listed(&file).map_err(crate::Error::Update)?;
+   crate::add(name, bytes, &url)
 }
 
 /// Whether a plugin that needs loader `min_sunbird` is held back on this one.
@@ -305,6 +330,18 @@ pub fn outdated(min_sunbird: &str) -> bool {
 /// `None` means up to date.
 fn query() -> Result<Option<Update>, String> {
    let site = Site::fetch()?;
+   // An older version.json, still signed, would otherwise roll plugins back.
+   if crate::signed::older(&site.loader, VERSION) {
+      // Nor may its hashes pass a later download.
+      HASHES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .clear();
+      return Err(format!(
+         "version.json lists {}, older than this loader",
+         site.loader
+      ));
+   }
    let loader = (site.loader.as_str() > VERSION).then_some(site.loader);
    let updates_loader = crate::platform().is_some_and(<dyn crate::Platform>::updates_loader);
    // Plugins come along with an in-app loader update, so one tap brings both. Elsewhere the
@@ -368,9 +405,11 @@ pub fn launcher_crcs() -> BTreeMap<String, u32> {
       .clone()
 }
 
-/// Downloads `plugins/<asset>` and checks that it starts with `magic` and
-/// has CRC-32 `expected_crc`, for files `version.json` lists without a
-/// version marker (the desktop launchers).
+/// Downloads `plugins/<asset>`, a file `version.json` lists without a version
+/// marker (the desktop launchers).
+///
+/// Its SHA-256 is checked by `fetch_asset`, and it must start with `magic` and
+/// have CRC-32 `expected_crc`.
 pub fn download_verified(asset: &str, magic: &[u8], expected_crc: u32) -> Result<Vec<u8>, String> {
    let bytes = fetch_asset(asset)?;
    verify_asset(asset, magic, expected_crc, &bytes)?;
@@ -381,13 +420,42 @@ pub fn download_verified(asset: &str, magic: &[u8], expected_crc: u32) -> Result
 pub fn download_released(asset: &str, magic: &[u8], expected_crc: u32) -> Result<Vec<u8>, String> {
    let bytes = crate::fetch::get(&format!("{RELEASES}{asset}"))
       .map_err(|err| format!("download {asset}: {err}"))?;
+   check_listed(asset, &bytes)?;
    verify_asset(asset, magic, expected_crc, &bytes)?;
    Ok(bytes)
 }
 
+/// The site's `plugins/<asset>` as the current signed `version.json` lists
+/// it, for a download no update check came before.
+pub fn download_listed(asset: &str) -> Result<Vec<u8>, String> {
+   Site::fetch()?;
+   fetch_asset(asset)
+}
+
+/// The site's `plugins/<asset>`, checked by [`check_listed`].
 fn fetch_asset(asset: &str) -> Result<Vec<u8>, String> {
-   crate::fetch::get(&format!("{ASSETS}plugins/{asset}"))
-      .map_err(|err| format!("download {asset}: {err}"))
+   let bytes = crate::fetch::get(&format!("{ASSETS}plugins/{asset}"))
+      .map_err(|err| format!("download {asset}: {err}"))?;
+   check_listed(asset, &bytes)?;
+   Ok(bytes)
+}
+
+/// Refuses `bytes` unless the last signed `version.json` lists their SHA-256
+/// for `asset`.
+fn check_listed(asset: &str, bytes: &[u8]) -> Result<(), String> {
+   match HASHES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(asset)
+   {
+      Some(listed) if *listed == crate::signed::sha256(bytes) => Ok(()),
+      Some(_) => {
+         Err(format!(
+            "the downloaded {asset} is not the one version.json lists"
+         ))
+      },
+      None => Err(format!("version.json lists no SHA-256 for {asset}")),
+   }
 }
 
 fn verify_asset(asset: &str, magic: &[u8], expected: u32, bytes: &[u8]) -> Result<(), String> {
@@ -407,8 +475,9 @@ fn check_crc(asset: &str, expected: u32, bytes: &[u8]) -> Result<(), String> {
    Ok(())
 }
 
-/// Downloads loader `asset` for `version` and checks that it starts with
-/// `magic` (the platform's executable header) and passes [`verify_loader`].
+/// Downloads loader `asset` for `version` (its SHA-256 checked by
+/// `fetch_asset`) and checks that it starts with `magic` (the platform's
+/// executable header) and passes [`verify_loader`].
 pub fn download_loader(
    asset: &str,
    magic: &[u8],
@@ -743,7 +812,8 @@ pub fn verify_loader(
    check_crc(asset, expected, bytes)
 }
 
-/// The site's `plugins/<name>.js`, checked against its CRC-32.
+/// The site's `plugins/<name>.js`, checked against the SHA-256 and CRC-32
+/// `version.json` lists.
 pub fn download_plugin(name: &str, expected_crc: Option<u32>) -> Result<String, String> {
    let asset = format!("{name}.js");
    let bytes = fetch_asset(&asset)?;
@@ -753,7 +823,8 @@ pub fn download_plugin(name: &str, expected_crc: Option<u32>) -> Result<String, 
    String::from_utf8(bytes).map_err(|err| format!("invalid UTF-8: {err}"))
 }
 
-/// The site's `plugins/<name>.wasm`, checked against its CRC-32.
+/// The site's `plugins/<name>.wasm`, checked against the SHA-256 and CRC-32
+/// `version.json` lists.
 fn download_component(name: &str, expected_crc: Option<u32>) -> Result<Vec<u8>, String> {
    let asset = format!("{name}.wasm");
    let expected = expected_crc.ok_or_else(|| format!("{asset}: version.json lists no CRC-32"))?;
@@ -1015,6 +1086,23 @@ mod tests {
       assert_eq!(site.launcher_crcs.get("sunbird-linux.sh"), Some(&42));
       let old = serde_json::from_str::<Site>(r#"{"loader": "1", "plugins": {}}"#).unwrap();
       assert!(old.launcher_crcs.is_empty() && old.loader_crcs.is_empty());
+      assert!(old.sha256.is_empty());
+      let hashed = serde_json::from_str::<Site>(
+         r#"{"loader": "1", "plugins": {}, "sha256": {"a.js": "ab"}}"#,
+      )
+      .unwrap();
+      assert_eq!(hashed.sha256.get("a.js").map(String::as_str), Some("ab"));
+   }
+
+   #[test]
+   fn checks_listed_hashes() {
+      HASHES
+         .lock()
+         .unwrap()
+         .insert("listed.js".to_owned(), crate::signed::sha256(b"listed"));
+      assert!(check_listed("listed.js", b"listed").is_ok());
+      assert!(check_listed("listed.js", b"other").is_err());
+      assert!(check_listed("unlisted.js", b"listed").is_err());
    }
 
    #[test]

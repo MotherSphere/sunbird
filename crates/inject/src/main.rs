@@ -19,6 +19,9 @@
 #[cfg(windows)] mod discord;
 #[cfg(windows)] mod http;
 #[cfg(windows)] mod shortcuts;
+#[cfg(windows)]
+#[path = "../../runtime/src/signed.rs"]
+mod signed;
 
 #[cfg(windows)]
 fn main() {
@@ -56,7 +59,10 @@ mod windows {
       process::Command,
       ptr,
       thread,
-      time::Duration,
+      time::{
+         Duration,
+         Instant,
+      },
    };
 
    use misstep::{
@@ -638,13 +644,17 @@ mod windows {
          return Ok(Some(dll));
       }
       let updated = site().and_then(|site| {
+         // One deadline for version.json and its signature, so a stalled
+         // network holds Discord back no longer than before.
+         let deadline = Instant::now() + Duration::from_secs(10);
          let manifest =
             crate::http::text(&format!("{site}/version.json"), Duration::from_secs(10))?;
+         trusted(&site, &manifest, home, deadline)?;
          // A failed self-update never stops Discord from starting with this
          // launcher.
          if auto
             && !self_updated
-            && let Some(expected) = listed_crc(&manifest, LAUNCHER_ASSET)
+            && let Some(expected) = listed_sha(&manifest, LAUNCHER_ASSET)
             && self_update(&site, &launcher, expected).unwrap_or(false)
          {
             return Ok(false);
@@ -664,10 +674,28 @@ mod windows {
       }
    }
 
-   /// Replaces `launcher` with the site's when its CRC-32 is not `expected`,
+   /// Refuses a `version.json` that no Sunbird release key signed, or one that
+   /// lists an older loader than the installed one, which would roll it back.
+   /// A localhost test site serves no signature.
+   fn trusted(site: &str, manifest: &str, home: &Path, deadline: Instant) -> misstep::Result<()> {
+      if site.starts_with("https://") {
+         let left = deadline.saturating_duration_since(Instant::now());
+         let sig = crate::http::text(&format!("{site}/version.json.sig"), left)?;
+         if !crate::signed::signed(manifest.as_bytes(), &sig) {
+            misstep::bail!("version.json is not signed by a Sunbird release key");
+         }
+      }
+      let have = fs::read_to_string(home.join("version.txt")).unwrap_or_default();
+      if loader_version(manifest).is_some_and(|listed| crate::signed::older(listed, have.trim())) {
+         misstep::bail!("version.json lists an older loader than the installed one");
+      }
+      Ok(())
+   }
+
+   /// Replaces `launcher` with the site's when its SHA-256 is not `expected`,
    /// and starts the new one with this one's arguments. True once it runs.
-   fn self_update(site: &str, launcher: &Path, expected: u32) -> misstep::Result<bool> {
-      if crc32fast::hash(&fs::read(launcher)?) == expected {
+   fn self_update(site: &str, launcher: &Path, expected: &str) -> misstep::Result<bool> {
+      if crate::signed::sha256(&fs::read(launcher)?) == expected {
          return Ok(false);
       }
       let fresh = launcher.with_file_name(format!("sunbird.exe.{}.new", std::process::id()));
@@ -694,23 +722,28 @@ mod windows {
       Ok(true)
    }
 
-   /// Whether `bytes` are a PE image with CRC-32 `expected`.
-   fn is_launcher(bytes: &[u8], expected: u32) -> bool {
-      bytes.starts_with(b"MZ") && crc32fast::hash(bytes) == expected
+   /// Whether `bytes` are a PE image with SHA-256 `expected`.
+   fn is_launcher(bytes: &[u8], expected: &str) -> bool {
+      bytes.starts_with(b"MZ") && crate::signed::sha256(bytes) == expected
    }
 
-   /// The CRC-32 `version.json` lists for `file`, in `launcher_crcs` or
-   /// `loader_crcs`.
-   fn listed_crc(manifest: &str, file: &str) -> Option<u32> {
+   /// The SHA-256 `version.json` lists for `file` in its `sha256` map, as 64
+   /// lowercase hex digits.
+   fn listed_sha<'a>(manifest: &'a str, file: &str) -> Option<&'a str> {
+      let map = manifest.get(manifest.find("\"sha256\"")?..)?;
       let key = format!("\"{file}\"");
-      let rest = manifest[manifest.find(&key)? + key.len()..]
+      let rest = map
+         .get(map.find(&key)? + key.len()..)?
          .trim_start()
          .strip_prefix(':')?
-         .trim_start();
-      let end = rest
-         .find(|c: char| !c.is_ascii_digit())
-         .unwrap_or(rest.len());
-      rest[..end].parse().ok()
+         .trim_start()
+         .strip_prefix('"')?;
+      let hex = rest.get(..64)?;
+      (rest.get(64..65) == Some("\"")
+         && hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+      .then_some(hex)
    }
 
    /// Puts `fresh` in place of `dest`. Windows lets a running launcher or a
@@ -770,8 +803,8 @@ mod windows {
       if dll.is_file() && fs::read_to_string(&stamp).is_ok_and(|have| have.trim() == version) {
          return Ok(());
       }
-      let expected = listed_crc(manifest, LOADER_ASSET)
-         .context("version.json lists no CRC-32 for the loader")?;
+      let expected = listed_sha(manifest, LOADER_ASSET)
+         .context("version.json lists no SHA-256 for the loader")?;
       // Per process, so a second launch mid-download writes its own file.
       let fresh = home.join(format!("phoenix.dll.{}.new", std::process::id()));
       // Discord waits on this download. With a DLL to fall back on, a slow one
@@ -810,9 +843,9 @@ mod windows {
       Ok(())
    }
 
-   /// Whether `bytes` are a PE image with CRC-32 `expected`, carrying the
+   /// Whether `bytes` are a PE image with SHA-256 `expected`, carrying the
    /// version marker every loader is built with (`crates/runtime/src/update.rs`).
-   fn is_loader(bytes: &[u8], expected: u32) -> bool {
+   fn is_loader(bytes: &[u8], expected: &str) -> bool {
       is_launcher(bytes, expected)
          && bytes
             .windows(16)
@@ -880,17 +913,26 @@ mod windows {
       }
 
       #[test]
-      fn reads_listed_crcs() {
+      fn reads_listed_hashes() {
          const EXE: &str = "sunbird-windows-x86_64.exe";
          const DLL: &str = "phoenix-windows-x86_64.dll";
-         let manifest = "{\n  \"loader\": \"1\",\n  \"loader_crcs\": {\n    \
-                         \"phoenix-windows-x86_64.dll\": 169525743\n  },\n  \
-                         \"launcher_crcs\": {\n    \"sunbird-linux.sh\": 7,\n    \
-                         \"sunbird-windows-x86_64.exe\": 3735928559\n  },\n  \"plugins\": {}\n}";
-         assert_eq!(super::listed_crc(manifest, EXE), Some(0xDEAD_BEEF));
-         assert_eq!(super::listed_crc(manifest, DLL), Some(169_525_743));
-         assert_eq!(super::listed_crc("{\"loader\": \"1\"}", DLL), None);
-         assert_eq!(super::listed_crc("{\"sunbird-windows-x86_64.exe\": \"x\"}", EXE), None);
+         let exe = "a".repeat(64);
+         let dll = "0123456789abcdef".repeat(4);
+         let crcs = "{\n  \"loader\": \"1\",\n  \"loader_crcs\": {\n    \
+                     \"phoenix-windows-x86_64.dll\": 169525743\n  },\n  \"launcher_crcs\": {\n    \
+                     \"sunbird-windows-x86_64.exe\": 7\n  },\n  \"plugins\": {}";
+         let manifest = format!(
+            "{crcs},\n  \"sha256\": {{\n    \"{DLL}\": \"{dll}\",\n    \"{EXE}\": \"{exe}\"\n  \
+             }}\n}}"
+         );
+         assert_eq!(super::listed_sha(&manifest, EXE), Some(exe.as_str()));
+         assert_eq!(super::listed_sha(&manifest, DLL), Some(dll.as_str()));
+         assert_eq!(super::listed_sha(&manifest, "other.dll"), None);
+         assert_eq!(super::listed_sha(&format!("{crcs}\n}}"), DLL), None);
+         let short = format!("{crcs},\n  \"sha256\": {{\"{DLL}\": \"{}\"}}}}", &dll[1..]);
+         assert_eq!(super::listed_sha(&short, DLL), None);
+         let upper = manifest.replace(&exe, &"A".repeat(64));
+         assert_eq!(super::listed_sha(&upper, EXE), None);
       }
 
       #[test]
@@ -912,13 +954,14 @@ mod windows {
 
       #[test]
       fn checks_a_downloaded_launcher() {
-         // The standard CRC-32 check value.
-         assert_eq!(crc32fast::hash(b"123456789"), 0xCBF4_3926);
          let exe = b"MZ\x90\0rest";
-         let crc = crc32fast::hash(exe);
-         assert!(super::is_launcher(exe, crc));
-         assert!(!super::is_launcher(exe, crc ^ 1));
-         assert!(!super::is_launcher(b"<html>", crc32fast::hash(b"<html>")));
+         let sha = crate::signed::sha256(exe);
+         assert!(super::is_launcher(exe, &sha));
+         assert!(!super::is_launcher(b"MZ\x90\0resT", &sha));
+         assert!(!super::is_launcher(
+            b"<html>",
+            &crate::signed::sha256(b"<html>")
+         ));
       }
 
       #[test]
