@@ -159,6 +159,16 @@ echo "ok: a missing ssh-keygen is reported once"
 update
 installed "a newer signed loader installs" loader2 $v2
 
+# A reinstall whose download fails keeps the installed version as the floor.
+rm "$site/version.json.sig"
+sh "$site/plugins/sunbird-linux.sh" "$t/discord" >/dev/null 2>&1 || true
+cp "$t/loader1" "$site/plugins/$loader"
+manifest $v1
+sign "$t/key"
+update
+installed "an older signed loader is refused after a failed reinstall" loader2 $v2
+cp "$t/loader2" "$site/plugins/$loader"
+
 # An installer forged to match the listed CRC-32 but not the SHA-256.
 cp "$site/plugins/sunbird-linux.sh" "$t/genuine.sh"
 printf '#!/bin/sh\ntouch "%s/tampered"\n' "$t" >"$site/plugins/sunbird-linux.sh"

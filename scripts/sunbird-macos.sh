@@ -221,7 +221,9 @@ if [ -n "\$crc" ] && [ "\${1:-}" != --update ] && [ -z "\${SUNBIRD_SELF_UPDATED:
    rm -f "\$tmp"
 fi
 unset SUNBIRD_SELF_UPDATED
-if [ -n "\$version" ] && { ! loader_fits || [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; }; then
+# A reinstall fetches the loader again, and the version it had stays the floor.
+if [ -n "\$version" ] && { [ "\${1:-}" = --update ] || ! loader_fits ||
+   [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; }; then
    # dyld refuses to start Discord when the inserted library isn't one, so a
    # captive portal's page must never replace it.
    want=\$(listed "libphoenix-macos-\$arch.dylib")
@@ -421,7 +423,6 @@ fi
 # First download now, so a missing network shows up here rather than as a
 # Discord without Sunbird.
 echo "Downloading Sunbird..."
-rm -f "$home/version"
 "$app/Contents/MacOS/sunbird" --update
 if [ -f "$home/libphoenix.dylib" ]; then
    echo "Sunbird is installed at $app. Quit Discord, then open Sunbird from there or Spotlight."

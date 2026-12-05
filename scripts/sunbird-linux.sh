@@ -215,7 +215,9 @@ if [ -n "\$crc" ] && [ "\${1:-}" != --update ] && [ -z "\${SUNBIRD_SELF_UPDATED:
    rm -f "\$tmp"
 fi
 unset SUNBIRD_SELF_UPDATED
-if [ -n "\$version" ] && [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; then
+# A reinstall fetches the loader again, and the version it had stays the floor.
+if [ -n "\$version" ] && { [ "\${1:-}" = --update ] ||
+   [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; }; then
    # A captive portal's page would otherwise replace the loader, and ld.so
    # skips a preload it can't map, starting Discord without Sunbird.
    want=\$(listed "\$loader")
@@ -316,7 +318,6 @@ fi
 # First download now, so a missing network shows up here rather than as a
 # Discord without Sunbird.
 echo "Downloading Sunbird..."
-rm -f "$home/version"
 "$home/sunbird" --update
 if [ -f "$home/libphoenix.so" ]; then
    echo "Sunbird is installed. Open \"Sunbird\" from your app menu to start Discord with it."

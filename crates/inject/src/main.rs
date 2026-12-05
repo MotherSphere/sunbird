@@ -803,6 +803,12 @@ mod windows {
       if dll.is_file() && fs::read_to_string(&stamp).is_ok_and(|have| have.trim() == version) {
          return Ok(());
       }
+      // version.txt lags the DLL when a launch stopped between swap and stamp.
+      if fs::read(dll)
+         .is_ok_and(|bytes| marked(&bytes).any(|have| crate::signed::older(version, have)))
+      {
+         misstep::bail!("version.json lists an older loader than the installed one");
+      }
       let expected = listed_sha(manifest, LOADER_ASSET)
          .context("version.json lists no SHA-256 for the loader")?;
       // Per process, so a second launch mid-download writes its own file.
@@ -850,6 +856,20 @@ mod windows {
          && bytes
             .windows(16)
             .any(|window| window == b"phoenix-version:")
+   }
+
+   /// The version in each `phoenix-version:<version>;` marker in `bytes`.
+   fn marked(bytes: &[u8]) -> impl Iterator<Item = &str> {
+      const MARKER: &[u8] = b"phoenix-version:";
+      bytes
+         .windows(MARKER.len())
+         .enumerate()
+         .filter(|(_, window)| *window == MARKER)
+         .filter_map(|(at, _)| {
+            let rest = bytes.get(at + MARKER.len()..)?;
+            let end = rest.iter().take(64).position(|&byte| byte == b';')?;
+            std::str::from_utf8(rest.get(..end)?).ok()
+         })
    }
 
    /// `"loader": "<version>"` from `version.json`.
@@ -910,6 +930,35 @@ mod windows {
             Some("2026.11.23.2353-b51d77c")
          );
          assert_eq!(super::loader_version("{}"), None);
+      }
+
+      #[test]
+      fn reads_version_markers() {
+         let dll = b"MZ phoenix-version:{} phoenix-version:2026.12.05.1300-2222222;\0";
+         let found: Vec<_> = super::marked(dll).collect();
+         assert_eq!(found.last(), Some(&"2026.12.05.1300-2222222"));
+         assert!(
+            found
+               .iter()
+               .any(|have| crate::signed::older("2026.12.05.1200-1111111", have))
+         );
+         assert_eq!(super::marked(b"MZ phoenix-version:").count(), 0);
+      }
+
+      #[test]
+      fn refuses_a_loader_older_than_the_dll() {
+         let dir = std::env::temp_dir().join(format!("sunbird-floor-{}", std::process::id()));
+         let _ = std::fs::remove_dir_all(&dir);
+         std::fs::create_dir_all(&dir).unwrap();
+         let dll = dir.join("phoenix.dll");
+         // The swap finished but version.txt still names the loader before it.
+         std::fs::write(dir.join("version.txt"), "2026.12.05.1100-0000000").unwrap();
+         std::fs::write(&dll, "MZ phoenix-version:2026.12.05.1300-2222222;").unwrap();
+         let manifest = "{\"loader\": \"2026.12.05.1200-1111111\"}";
+         let err = super::update("http://127.0.0.1:9", manifest, &dir, &dll).unwrap_err();
+         assert!(err.to_string().contains("older loader"), "{err}");
+         assert!(std::fs::read(&dll).unwrap().ends_with(b"2222222;"));
+         std::fs::remove_dir_all(&dir).unwrap();
       }
 
       #[test]
